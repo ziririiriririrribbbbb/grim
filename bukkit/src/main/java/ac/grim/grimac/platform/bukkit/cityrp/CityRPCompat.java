@@ -25,7 +25,9 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerVelocityEvent;
 import org.bukkit.inventory.ItemStack;
@@ -77,6 +79,7 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     private final Map<String, Integer> decisions = new ConcurrentHashMap<>();
 
     private volatile Rules rules = Rules.DISABLED;
+    private final GunAim aim = new GunAim();
     private BukkitTask task;
     private Attribute movementSpeed;
     private Method xvVehicleOfRider;
@@ -113,6 +116,7 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         xvRiding.clear();
         lastDamage.clear();
         lastLog.clear();
+        aim.clear();
     }
 
     // ------------------------------------------------------------------ config
@@ -121,7 +125,12 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         try {
             File file = new File(plugin.getDataFolder(), "cityrp.yml");
             if (!file.exists()) plugin.saveResource("cityrp.yml", false);
-            rules = Rules.parse(YamlConfiguration.loadConfiguration(file));
+            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+            rules = Rules.parse(yaml);
+            GunAim.Settings aimSettings = GunAim.Settings.parse(yaml.getConfigurationSection("aim"));
+            // the aim tracker lives on the main thread; a reload may come from any thread
+            if (Bukkit.isPrimaryThread()) aim.configure(aimSettings);
+            else Bukkit.getScheduler().runTask(plugin, () -> aim.configure(aimSettings));
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING, "[CityRP] cityrp.yml could not be read, compatibility is off", e);
             rules = Rules.DISABLED;
@@ -217,10 +226,11 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     // ------------------------------------------------------------------ sampling (main thread)
 
     private void sample() {
+        aim.tick();
         Rules r = rules;
         if (!r.enabled()) return;
         tick++;
-        boolean xvTick = xvVehicleOfRider != null && tick % 5 == 0;
+        boolean xvTick = xvVehicleOfRider != null && (tick & 1) == 0;
         boolean gunTick = (tick & 1) == 0;
         long now = System.nanoTime();
         for (Player p : Bukkit.getOnlinePlayers()) {
@@ -269,11 +279,14 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         mark(rules, id, State.PUSHED, System.nanoTime());
     }
 
-    /** A shot marks the gun state at once, without waiting for the next sample. */
+    /** A shot marks the gun state at once, without waiting for the next sample, and goes to the aim analysis. */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInteract(PlayerInteractEvent e) {
-        if (e.getItem() != null && e.getItem().getType() == Material.PAPER && holdsGun(e.getPlayer())) {
-            mark(rules, e.getPlayer().getUniqueId(), State.GUN, System.nanoTime());
+        if (e.getItem() == null || e.getItem().getType() != Material.PAPER || !holdsGun(e.getPlayer())) return;
+        mark(rules, e.getPlayer().getUniqueId(), State.GUN, System.nanoTime());
+        if (e.getHand() == EquipmentSlot.HAND
+                && (e.getAction() == Action.RIGHT_CLICK_AIR || e.getAction() == Action.RIGHT_CLICK_BLOCK)) {
+            aim.shot(e.getPlayer());
         }
     }
 
@@ -284,6 +297,7 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         xvRiding.remove(id);
         lastDamage.remove(id);
         lastLog.remove(id);
+        aim.quit(id);
     }
 
     // ------------------------------------------------------------------ optional plugins (reflection)
