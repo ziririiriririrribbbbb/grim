@@ -13,7 +13,9 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.util.Vector;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -65,6 +67,8 @@ final class GunAim {
     private static final class Track {
         final double[] x = new double[HISTORY], y = new double[HISTORY], z = new double[HISTORY];
         World world;
+        Player player;
+        boolean armed, skip;
         int head = -1, size;
         float yaw, pitch, prevYaw, prevPitch;
         // tracking session
@@ -105,6 +109,8 @@ final class GunAim {
     }
 
     private final Map<UUID, Track> tracks = new HashMap<>();
+    /** This tick's online players, reused so the pair loop allocates nothing. */
+    private final List<Track> active = new ArrayList<>();
     private Settings settings = Settings.parse(null);
     private final Predicate<Player> armed, skipped;
 
@@ -123,25 +129,36 @@ final class GunAim {
 
     void quit(UUID id) {
         tracks.remove(id);
+        active.removeIf(t -> t.player != null && t.player.getUniqueId().equals(id));
     }
 
     void clear() {
         tracks.clear();
+        active.clear();
     }
 
     void tick() {
         Settings s = settings;
         if (!s.enabled()) return;
+        active.clear();
+        boolean anyArmed = false;
         for (Player p : Bukkit.getOnlinePlayers()) {
-            tracks.computeIfAbsent(p.getUniqueId(), k -> new Track()).record(p.getLocation());
+            Track tr = tracks.computeIfAbsent(p.getUniqueId(), k -> new Track());
+            tr.record(p.getLocation());
+            tr.player = p;
+            // both are cached map reads, evaluated once per player per tick (not per pair)
+            tr.skip = skipped.test(p) || p.getGameMode() == GameMode.SPECTATOR || p.isDead();
+            tr.armed = !tr.skip && armed.test(p);
+            anyArmed |= tr.armed;
+            active.add(tr);
         }
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            Track me = tracks.get(p.getUniqueId());
-            if (!armed.test(p) || skipped.test(p) || p.getGameMode() == GameMode.SPECTATOR || me.size < 2) {
+        if (!anyArmed) return;
+        for (Track me : active) {
+            if (!me.armed || me.size < 2) {
                 me.reset();
                 continue;
             }
-            analyse(s, p, me);
+            analyse(s, me.player, me);
         }
     }
 
@@ -151,28 +168,30 @@ final class GunAim {
         int ago = Math.max(0, Math.min(HISTORY - 2, (int) Math.round(p.getPing() / 50.0)));
         double[] look = direction(me.yaw, me.pitch);
 
-        // the player closest to the crosshair, as the shooter saw them
+        // the player closest to the crosshair, as the shooter saw them (best cosine first, one acos at the end)
         Player best = null;
-        double bestErr = Double.MAX_VALUE, bestRadius = 1;
+        double bestCos = Math.cos(Math.toRadians(s.cone())), bestDist = 1;
         Track bestTrack = null;
         double maxSq = s.maxDistance() * s.maxDistance();
-        for (Player t : p.getWorld().getPlayers()) {
-            if (t == p || t.getGameMode() == GameMode.SPECTATOR || t.isDead() || skipped.test(t)) continue;
-            Track tr = tracks.get(t.getUniqueId());
-            if (tr == null || tr.world != p.getWorld()) continue;
+        World world = p.getWorld();
+        for (Track tr : active) {
+            if (tr == me || tr.skip || tr.world != world) continue;
             int i = tr.at(ago);
             if (i < 0) continue;
             double dx = tr.x[i] - ex, dy = tr.y[i] + AIM_HEIGHT - ey, dz = tr.z[i] - ez;
             double distSq = dx * dx + dy * dy + dz * dz;
             if (distSq > maxSq || distSq < 4) continue;
-            double err = angle(look, normalize(dx, dy, dz));
-            if (err < bestErr) {
-                bestErr = err;
-                best = t;
+            double dist = Math.sqrt(distSq);
+            double cos = (look[0] * dx + look[1] * dy + look[2] * dz) / dist;
+            if (cos > bestCos) {
+                bestCos = cos;
+                best = tr.player;
                 bestTrack = tr;
-                bestRadius = Math.toDegrees(Math.atan2(HALF_WIDTH, Math.sqrt(distSq)));
+                bestDist = dist;
             }
         }
+        double bestErr = best == null ? Double.MAX_VALUE : Math.toDegrees(Math.acos(Math.min(1, bestCos)));
+        double bestRadius = Math.toDegrees(Math.atan2(HALF_WIDTH, bestDist));
         if (best == null || bestErr > s.cone()) {
             me.reset();
             return;

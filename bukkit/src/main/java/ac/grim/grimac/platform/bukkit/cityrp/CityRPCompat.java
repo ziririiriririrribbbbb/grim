@@ -77,8 +77,11 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     private final Map<String, Integer> decisions = new ConcurrentHashMap<>();
 
     private volatile Rules rules = Rules.DISABLED;
-    private final GunAim aim = new GunAim(CityRPCompat::holdsGun,
-            p -> p.isInsideVehicle() || Boolean.TRUE.equals(xvRiding.get(p.getUniqueId())) || cursorOpen(p));
+    /** Sampled once per tick (gun every 2): whether a player holds a gun, and rides or has a CursorUI screen. */
+    private final Map<UUID, Boolean> gunHeld = new ConcurrentHashMap<>();
+    private final Map<UUID, Boolean> busy = new ConcurrentHashMap<>();
+    private final GunAim aim = new GunAim(p -> Boolean.TRUE.equals(gunHeld.get(p.getUniqueId())),
+            p -> Boolean.TRUE.equals(busy.get(p.getUniqueId())));
     private BukkitTask task;
     private Attribute movementSpeed;
     private Method xvVehicleOfRider;
@@ -113,6 +116,8 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         HandlerList.unregisterAll(this);
         until.clear();
         xvRiding.clear();
+        gunHeld.clear();
+        busy.clear();
         lastDamage.clear();
         lastLog.clear();
         aim.clear();
@@ -225,22 +230,27 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     // ------------------------------------------------------------------ sampling (main thread)
 
     private void sample() {
-        aim.tick();
         Rules r = rules;
-        if (!r.enabled()) return;
         tick++;
-        boolean xvTick = xvVehicleOfRider != null && (tick & 1) == 0;
+        // XV walks every vehicle per call; the 3 s vehicle grace covers the gap between samples
+        boolean xvTick = xvVehicleOfRider != null && (tick & 3) == 0;
         boolean gunTick = (tick & 1) == 0;
         long now = System.nanoTime();
         for (Player p : Bukkit.getOnlinePlayers()) {
             UUID id = p.getUniqueId();
             if (xvTick) xvRiding.put(id, xvRider(p));
-            if (p.isInsideVehicle() || Boolean.TRUE.equals(xvRiding.get(id))) mark(r, id, State.VEHICLE, now);
-            if (gunTick && holdsGun(p)) mark(r, id, State.GUN, now);
-            if (cursorOpen(p)) mark(r, id, State.CURSOR, now);
+            if (gunTick) gunHeld.put(id, holdsGun(p));
+            boolean riding = p.isInsideVehicle() || Boolean.TRUE.equals(xvRiding.get(id));
+            boolean cursor = cursorOpen(p);
+            busy.put(id, riding || cursor);
+            if (!r.enabled()) continue;
+            if (riding) mark(r, id, State.VEHICLE, now);
+            if (Boolean.TRUE.equals(gunHeld.get(id))) mark(r, id, State.GUN, now);
+            if (cursor) mark(r, id, State.CURSOR, now);
             if (p.getPose() == Pose.SWIMMING && !p.isInWater()) mark(r, id, State.POSE, now);
             if (movementLocked(p)) mark(r, id, State.LOCKED, now);
         }
+        aim.tick();
     }
 
     private void mark(Rules r, UUID id, State s, long now) {
@@ -290,6 +300,8 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         UUID id = e.getPlayer().getUniqueId();
         until.remove(id);
         xvRiding.remove(id);
+        gunHeld.remove(id);
+        busy.remove(id);
         lastDamage.remove(id);
         lastLog.remove(id);
         aim.quit(id);
