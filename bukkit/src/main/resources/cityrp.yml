@@ -19,8 +19,9 @@ debug: false
 
 states:
   # XV araç / ModelEngine koltuğu ya da herhangi bir binek. Araç sunucuda sürülür, oyuncunun hareketi önemsiz.
+  # Hız/timer/araç kontrolleri dahil hepsi kapalı; inişten sonra 3 sn daha.
   vehicle:
-    grace-ms: 2500
+    grace-ms: 3000
     checks: ["*"]
 
   # Elde Minefield Guns silahı: sağ tık atış, kamera tepmesi (dönüş paketi), dürbün yavaşlığı.
@@ -49,3 +50,23 @@ states:
   pushed:
     grace-ms: 1500
     checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "AntiKB", "Knockback"]
+
+# Silah nişan analizi (Minefield Guns). Mermi sunucuda hesaplandığı için Grim'in dövüş kontrolleri görmez.
+# Her atışta nişanın, hedefin oyuncunun ekranındaki yerine (ping kadar önceki konumuna) göre ne kadar yakın
+# olduğu ölçülür. Yalnız yetkiliye uyarı (grim.alerts, /grim alerts açık) ve konsol kaydı; ceza yok.
+aim:
+  enabled: true
+  max-distance: 96
+  # Flick: tek tikte büyük dönüş + hedefin tam ortasında bitiş. "center" vücut yarı genişliğinin oranı
+  # (0.35 = merkezden yarı genişliğin %35'i kadar). Sayaç "limit"e varınca uyarı; dakikada "decay" kadar düşer.
+  flick:
+    min-turn: 25
+    center: 0.35
+    limit: 4
+    decay-per-minute: 1
+  # Kilit: hareket eden hedefe arka arkaya atışların hepsi merkeze çok yakın.
+  lock:
+    center: 0.2
+    streak: 12
+    min-target-turn: 1.5
+    max-gap-ms: 500
