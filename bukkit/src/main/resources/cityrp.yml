@@ -1,0 +1,51 @@
+# CityRP uyumu: sunucunun kendi mekaniklerinde (silah, XV araçları, kelepçe/sürükleme, yere düşme/yüzüstü,
+# CursorUI telefon imleci) Grim'in yanlış alarmlarını bastırır. Bir durum sürerken ve bittikten sonra
+# "grace-ms" kadar, o durumun "checks" listesindeki kontroller ne uyarı ne setback verir.
+# Desen: tam ad ya da * joker ("BadPackets*", "*Sprint", "*" = hepsi). Büyük/küçük harf fark etmez.
+# /grim reload bu dosyayı da yeniden okur.
+
+enabled: true
+
+# Hiçbir durumda bastırılmayan kontroller (çökertme/istismar paketleri, sohbet, vuruş mesafesi).
+never-exempt:
+  - "Crash*"
+  - "Exploit*"
+  - "Chat*"
+  - "Reach"
+  - "Hitboxes"
+
+# true: bastırılan her uyarı (oyuncu başına saniyede en çok bir) konsola yazılır. Ayar yaparken aç.
+debug: false
+
+states:
+  # XV araç / ModelEngine koltuğu ya da herhangi bir binek. Araç sunucuda sürülür, oyuncunun hareketi önemsiz.
+  vehicle:
+    grace-ms: 2500
+    checks: ["*"]
+
+  # Elde Minefield Guns silahı: sağ tık atış, kamera tepmesi (dönüş paketi), dürbün yavaşlığı.
+  gun:
+    grace-ms: 1500
+    checks: ["Aim*", "BadPackets*", "PacketOrder*", "MultiActions*", "Post", "NoSlow", "*Sprint",
+             "*Place*", "*Break", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
+
+  # CursorUI imleci ya da ekranı açık (telefon, harita, menüler): sahte hotbar/oyun modu yalnız istemcide.
+  cursor:
+    grace-ms: 2000
+    checks: ["Aim*", "BadPackets*", "PacketOrder*", "MultiActions*", "Post", "NoSlow", "*Sprint", "Simulation",
+             "*Place*", "*Break", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
+
+  # Sunucunun zorla verdiği duruş: yere düşmüş (CitySaglik) ya da yüzüstü (silah). Yatak/uyku Grim'de zaten var.
+  pose:
+    grace-ms: 2000
+    checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "NoSlow", "AntiKB", "Knockback"]
+
+  # Hareketi kilitli (kelepçe, baygın: hız özelliği 0).
+  locked:
+    grace-ms: 2000
+    checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "NoSlow", "AntiKB", "Knockback"]
+
+  # Bir eklenti oyuncuyu itiyor (polis götürme, yaralı sürükleme): hasarsız hız verilmesi.
+  pushed:
+    grace-ms: 1500
+    checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "AntiKB", "Knockback"]
