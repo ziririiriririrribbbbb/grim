@@ -51,22 +51,25 @@ states:
     grace-ms: 1500
     checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "AntiKB", "Knockback"]
 
-# Silah nişan analizi (Minefield Guns). Mermi sunucuda hesaplandığı için Grim'in dövüş kontrolleri görmez.
-# Her atışta nişanın, hedefin oyuncunun ekranındaki yerine (ping kadar önceki konumuna) göre ne kadar yakın
-# olduğu ölçülür. Yalnız yetkiliye uyarı (grim.alerts, /grim alerts açık) ve konsol kaydı; ceza yok.
+# Nişan kilidi tespiti (Minefield Guns). İsabete bakılmaz; silah elindeyken her tik, nişangâhına en yakın
+# oyuncu ekranında kayarken (hedefin ping kadar önceki konumuyla) kameranın hedefi ne kadar kusursuz izlediği
+# ölçülür. İnsan geç tepki verir, fazla/eksik çevirir; aimbot hedefin istediği dönüşü neredeyse birebir yapar.
+# Araçtaki ya da CursorUI ekranı açık oyuncu sayılmaz. Yalnız yetkiliye uyarı (/grim alerts) + konsol, ceza yok.
 aim:
   enabled: true
   max-distance: 96
-  # Flick: tek tikte büyük dönüş + hedefin tam ortasında bitiş. "center" vücut yarı genişliğinin oranı
-  # (0.35 = merkezden yarı genişliğin %35'i kadar). Sayaç "limit"e varınca uyarı; dakikada "decay" kadar düşer.
-  flick:
-    min-turn: 25
-    center: 0.35
-    limit: 4
-    decay-per-minute: 1
-  # Kilit: hareket eden hedefe arka arkaya atışların hepsi merkeze çok yakın.
+  # Nişangâha bu kadar dereceden yakın oyuncu hedef sayılır.
+  cone: 6
+  # Hedef ekranda tik başına en az bu kadar derece kaymalı (yavaş hedefte ölçüm yapılmaz).
+  min-target-turn: 1.2
+  # Kilit: "window" tik boyunca dönüş farkının medyanı "max-residual" dereceden azsa ve nişan vücut
+  # merkezine "max-center" (yarı genişlik oranı) kadar yakınsa uyarı.
   lock:
-    center: 0.2
-    streak: 12
-    min-target-turn: 1.5
-    max-gap-ms: 500
+    window: 40
+    max-residual: 0.3
+    max-center: 0.5
+  # Duvar arkası: blok arkasındaki hareketli oyuncuyu "ticks" tik boyunca nişangâhında tutmak.
+  wall:
+    ticks: 30
+  # Aynı oyuncu için iki uyarı arası en az süre.
+  cooldown-seconds: 30
