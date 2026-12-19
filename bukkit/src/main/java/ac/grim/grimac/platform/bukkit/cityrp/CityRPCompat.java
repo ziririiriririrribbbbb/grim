@@ -25,9 +25,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerVelocityEvent;
 import org.bukkit.inventory.ItemStack;
@@ -79,7 +77,8 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     private final Map<String, Integer> decisions = new ConcurrentHashMap<>();
 
     private volatile Rules rules = Rules.DISABLED;
-    private final GunAim aim = new GunAim();
+    private final GunAim aim = new GunAim(CityRPCompat::holdsGun,
+            p -> p.isInsideVehicle() || Boolean.TRUE.equals(xvRiding.get(p.getUniqueId())) || cursorOpen(p));
     private BukkitTask task;
     private Attribute movementSpeed;
     private Method xvVehicleOfRider;
@@ -279,15 +278,11 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         mark(rules, id, State.PUSHED, System.nanoTime());
     }
 
-    /** A shot marks the gun state at once, without waiting for the next sample, and goes to the aim analysis. */
+    /** A shot marks the gun state at once, without waiting for the next sample. */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInteract(PlayerInteractEvent e) {
         if (e.getItem() == null || e.getItem().getType() != Material.PAPER || !holdsGun(e.getPlayer())) return;
         mark(rules, e.getPlayer().getUniqueId(), State.GUN, System.nanoTime());
-        if (e.getHand() == EquipmentSlot.HAND
-                && (e.getAction() == Action.RIGHT_CLICK_AIR || e.getAction() == Action.RIGHT_CLICK_BLOCK)) {
-            aim.shot(e.getPlayer());
-        }
     }
 
     @EventHandler

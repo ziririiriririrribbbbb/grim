@@ -8,6 +8,8 @@
 - Build: `./gradlew :bukkit:shadowJar` needs a JDK 25 runtime (fabric-loom). Without the fabric toolchain,
   drop the `fabric` includes from settings.gradle.kts locally. Jar: `bukkit/build/libs/grimac-bukkit-*.jar`.
 - Tuning: set `debug: true` in cityrp.yml to log suppressed flags; punishments stay Grim's default (alert/log only).
-- Gun aim analysis: `GunAim.java` (settings `aim:` in cityrp.yml). Each gun right click is compared with every
-  player's position ping ticks ago; "flick" (big one-tick turn ending near a body center, counted with decay) and
-  "lock" (burst of shots near the center of a moving target) alert staff with `/grim alerts` on and log. No punishment.
+- Gun aim lock detection: `GunAim.java` (settings `aim:` in cityrp.yml). Hits are ignored. Every tick a gun
+  holder's turn is compared with the turn the nearest-to-crosshair player's movement asked for (target position
+  ping ticks back, shooter's own movement included). "lock": median difference near zero over a window while on
+  the body center; "wall": following a moving player behind blocks. Staff alert (`/grim alerts`) + log only.
+  Thresholds are first guesses; tune them from the console log with real players.

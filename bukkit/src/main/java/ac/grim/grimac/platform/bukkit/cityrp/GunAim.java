@@ -5,51 +5,55 @@ import ac.grim.grimac.api.GrimAbstractAPI;
 import ac.grim.grimac.api.GrimUser;
 import ac.grim.grimac.platform.bukkit.GrimACBukkitLoaderPlugin;
 import org.bukkit.Bukkit;
+import org.bukkit.FluidCollisionMode;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
+import org.bukkit.util.Vector;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
- * Aim analysis for Minefield Guns shots. Guns hit by a server-side raycast, so Grim's combat checks never see
- * them; this looks at where the shooter aimed against where every other player was (as the shooter saw them,
- * that is ping ticks ago) and alerts staff. It never cancels a shot or punishes: alert and log only.
+ * Aim lock detection for players holding a Minefield Guns gun. Hits do not matter (hitting is easy); what an
+ * aimbot gives away is how the camera follows a player. Every tick, while a target crosses the shooter's view,
+ * the shooter's own turn is compared with the turn the target's movement asked for (target positions are taken
+ * ping ticks back, as the shooter saw them):
  * <ul>
- *     <li>Flick: a big turn in one tick that ends almost on a player's body center, again and again.</li>
- *     <li>Lock: a burst of shots that stays near the center of a moving target for many shots in a row.</li>
+ *     <li>Lock: over a window of tracking ticks the median difference stays almost zero and the crosshair stays
+ *     on the body center. A human over- and under-shoots, reacts late and jitters.</li>
+ *     <li>Wall: the crosshair follows a moving player that is behind blocks for a long time.</li>
  * </ul>
- * Main thread only.
+ * Alert and log only, never a punishment. Shooters in a vehicle or with a CursorUI screen open are skipped
+ * (their camera is turned by the server). Main thread only.
  */
 final class GunAim {
 
     private static final int HISTORY = 20;
-    /** Body half width used for the angular size of a target (blocks). */
     private static final double HALF_WIDTH = 0.3;
-    private static final double BODY_LOW = 0.2, BODY_HIGH = 1.7;
+    /** Aim point: upper body (feet + 1.3). */
+    private static final double AIM_HEIGHT = 1.3;
 
-    record Settings(boolean enabled, double maxDistance, double flickSnap, double flickCenter, double flickLimit,
-                    double flickDecayPerMinute, double lockCenter, int lockStreak, double lockMinTurn, long lockGapMs) {
-        static final Settings OFF = new Settings(false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-
+    record Settings(boolean enabled, double maxDistance, double cone, double minTargetTurn, int window,
+                    double maxResidual, double maxCenter, int wallTicks, long cooldownMs) {
         static Settings parse(ConfigurationSection c) {
             // an older cityrp.yml without the section gets the defaults
             if (c == null) c = new org.bukkit.configuration.MemoryConfiguration();
             return new Settings(c.getBoolean("enabled", true),
                     clamp(c.getDouble("max-distance", 96), 8, 256),
-                    clamp(c.getDouble("flick.min-turn", 25), 5, 180),
-                    clamp(c.getDouble("flick.center", 0.35), 0.05, 1),
-                    clamp(c.getDouble("flick.limit", 4), 1, 100),
-                    clamp(c.getDouble("flick.decay-per-minute", 1), 0, 100),
-                    clamp(c.getDouble("lock.center", 0.2), 0.02, 1),
-                    (int) clamp(c.getInt("lock.streak", 12), 3, 200),
-                    clamp(c.getDouble("lock.min-target-turn", 1.5), 0, 45),
-                    (long) clamp(c.getLong("lock.max-gap-ms", 500), 50, 5000));
+                    clamp(c.getDouble("cone", 6), 1, 45),
+                    clamp(c.getDouble("min-target-turn", 1.2), 0.2, 45),
+                    (int) clamp(c.getInt("lock.window", 40), 10, 400),
+                    clamp(c.getDouble("lock.max-residual", 0.3), 0.01, 10),
+                    clamp(c.getDouble("lock.max-center", 0.5), 0.05, 5),
+                    (int) clamp(c.getInt("wall.ticks", 30), 5, 400),
+                    (long) clamp(c.getLong("cooldown-seconds", 30), 0, 3600) * 1000L);
         }
 
         private static double clamp(double v, double lo, double hi) {
@@ -57,18 +61,19 @@ final class GunAim {
         }
     }
 
-    /** Positions and rotation of one player over the last ticks. */
+    /** Positions and rotation of one player over the last ticks, plus the analysis state when they aim. */
     private static final class Track {
         final double[] x = new double[HISTORY], y = new double[HISTORY], z = new double[HISTORY];
         World world;
         int head = -1, size;
         float yaw, pitch, prevYaw, prevPitch;
-        // shooter state
-        double flick;
-        long flickAt;
-        UUID lockTarget;
-        int lockStreak;
-        long lastShot;
+        // tracking session
+        UUID target;
+        double[] residual;
+        double[] center;
+        double speedSum;
+        int samples, wall;
+        long alertAt;
 
         void record(Location l) {
             if (world != l.getWorld()) {
@@ -86,24 +91,33 @@ final class GunAim {
             pitch = l.getPitch();
         }
 
-        /** Index of the position {@code ago} ticks back, or -1. */
         int at(int ago) {
             if (ago < 0 || ago >= size) return -1;
             return Math.floorMod(head - ago, HISTORY);
         }
+
+        void reset() {
+            target = null;
+            samples = 0;
+            wall = 0;
+            speedSum = 0;
+        }
     }
 
     private final Map<UUID, Track> tracks = new HashMap<>();
-    private Settings settings = Settings.OFF;
+    private Settings settings = Settings.parse(null);
+    private final Predicate<Player> armed, skipped;
+
+    GunAim(Predicate<Player> armed, Predicate<Player> skipped) {
+        this.armed = armed;
+        this.skipped = skipped;
+    }
 
     void configure(Settings s) {
         settings = s;
-    }
-
-    void tick() {
-        if (!settings.enabled()) return;
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            tracks.computeIfAbsent(p.getUniqueId(), k -> new Track()).record(p.getLocation());
+        for (Track t : tracks.values()) {
+            t.reset();
+            t.residual = null;
         }
     }
 
@@ -115,89 +129,132 @@ final class GunAim {
         tracks.clear();
     }
 
-    /** One gun shot (a right click while holding a gun). */
-    void shot(Player shooter) {
+    void tick() {
         Settings s = settings;
         if (!s.enabled()) return;
-        Track me = tracks.get(shooter.getUniqueId());
-        if (me == null) return;
-        Location eye = shooter.getEyeLocation();
-        double ex = eye.getX(), ey = eye.getY(), ez = eye.getZ();
-        double[] dir = direction(eye.getYaw(), eye.getPitch());
-        int ping = Math.max(0, Math.min(HISTORY - 2, (int) Math.round(shooter.getPing() / 50.0)));
-
-        // The player the shooter aimed closest to, measured in units of that player's angular half width.
-        UUID best = null;
-        double bestRel = Double.MAX_VALUE, bestTurn = 0;
-        double maxSq = s.maxDistance() * s.maxDistance();
-        for (Player t : shooter.getWorld().getPlayers()) {
-            if (t == shooter || t.getGameMode() == GameMode.SPECTATOR || t.isDead()) continue;
-            Track tr = tracks.get(t.getUniqueId());
-            if (tr == null || tr.world != shooter.getWorld()) continue;
-            for (int ago = Math.max(0, ping - 1); ago <= ping + 1; ago++) {
-                int i = tr.at(ago);
-                if (i < 0) continue;
-                double dx = tr.x[i] - ex, dz = tr.z[i] - ez;
-                double distSq = dx * dx + dz * dz;
-                if (distSq > maxSq || distSq < 1) continue;
-                double err = angleToSegment(ex, ey, ez, dir, tr.x[i], tr.y[i] + BODY_LOW, tr.y[i] + BODY_HIGH, tr.z[i]);
-                double radius = Math.toDegrees(Math.atan2(HALF_WIDTH, Math.sqrt(distSq)));
-                double rel = err / radius;
-                if (rel < bestRel) {
-                    bestRel = rel;
-                    best = t.getUniqueId();
-                    bestTurn = targetTurn(tr, ex, ez, ago);
-                }
-            }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            tracks.computeIfAbsent(p.getUniqueId(), k -> new Track()).record(p.getLocation());
         }
-
-        long now = System.currentTimeMillis();
-        // flick: decay, then count a large one-tick turn that ends near a body center
-        if (me.flick > 0 && s.flickDecayPerMinute() > 0) {
-            me.flick = Math.max(0, me.flick - (now - me.flickAt) / 60000.0 * s.flickDecayPerMinute());
-        }
-        me.flickAt = now;
-        // the turn since the last sample(s): the shot may arrive before or after this tick's sample
-        double turn = Math.max(angle(direction(me.yaw, me.pitch), dir), angle(direction(me.prevYaw, me.prevPitch), dir));
-        if (best != null && turn >= s.flickSnap() && bestRel <= s.flickCenter()) {
-            me.flick += 1;
-            if (me.flick >= s.flickLimit()) {
-                alert(shooter, "flick", String.format(Locale.ROOT, "turn %.0f°, %.0f%% from center, %.1f/%.0f",
-                        turn, bestRel * 100, me.flick, s.flickLimit()));
-                me.flick = s.flickLimit() / 2;
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            Track me = tracks.get(p.getUniqueId());
+            if (!armed.test(p) || skipped.test(p) || p.getGameMode() == GameMode.SPECTATOR || me.size < 2) {
+                me.reset();
+                continue;
             }
-        }
-
-        // lock: consecutive shots near the center of the same moving target
-        boolean burst = now - me.lastShot <= s.lockGapMs();
-        me.lastShot = now;
-        if (best != null && bestRel <= s.lockCenter() && bestTurn >= s.lockMinTurn()) {
-            if (burst && best.equals(me.lockTarget)) me.lockStreak++;
-            else me.lockStreak = 1;
-            me.lockTarget = best;
-            if (me.lockStreak >= s.lockStreak()) {
-                alert(shooter, "lock", String.format(Locale.ROOT, "%d shots in a row within %.0f%% of center, target moving %.1f°/tick",
-                        me.lockStreak, s.lockCenter() * 100, bestTurn));
-                me.lockStreak = 0;
-            }
-        } else if (best == null || bestRel > s.lockCenter() * 2.5 || !best.equals(me.lockTarget)) {
-            me.lockStreak = 0;
-            me.lockTarget = null;
+            analyse(s, p, me);
         }
     }
 
-    /** How fast (degrees per tick) the target crossed the shooter's view around {@code ago} ticks back. */
-    private static double targetTurn(Track tr, double ex, double ez, int ago) {
-        int a = tr.at(ago), b = tr.at(ago + 1);
-        if (a < 0 || b < 0) return 0;
-        double ya = Math.atan2(tr.z[a] - ez, tr.x[a] - ex), yb = Math.atan2(tr.z[b] - ez, tr.x[b] - ex);
-        double d = Math.abs(ya - yb);
-        if (d > Math.PI) d = 2 * Math.PI - d;
-        return Math.toDegrees(d);
+    private void analyse(Settings s, Player p, Track me) {
+        Location eye = p.getEyeLocation();
+        double ex = eye.getX(), ey = eye.getY(), ez = eye.getZ();
+        int ago = Math.max(0, Math.min(HISTORY - 2, (int) Math.round(p.getPing() / 50.0)));
+        double[] look = direction(me.yaw, me.pitch);
+
+        // the player closest to the crosshair, as the shooter saw them
+        Player best = null;
+        double bestErr = Double.MAX_VALUE, bestRadius = 1;
+        Track bestTrack = null;
+        double maxSq = s.maxDistance() * s.maxDistance();
+        for (Player t : p.getWorld().getPlayers()) {
+            if (t == p || t.getGameMode() == GameMode.SPECTATOR || t.isDead() || skipped.test(t)) continue;
+            Track tr = tracks.get(t.getUniqueId());
+            if (tr == null || tr.world != p.getWorld()) continue;
+            int i = tr.at(ago);
+            if (i < 0) continue;
+            double dx = tr.x[i] - ex, dy = tr.y[i] + AIM_HEIGHT - ey, dz = tr.z[i] - ez;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > maxSq || distSq < 4) continue;
+            double err = angle(look, normalize(dx, dy, dz));
+            if (err < bestErr) {
+                bestErr = err;
+                best = t;
+                bestTrack = tr;
+                bestRadius = Math.toDegrees(Math.atan2(HALF_WIDTH, Math.sqrt(distSq)));
+            }
+        }
+        if (best == null || bestErr > s.cone()) {
+            me.reset();
+            return;
+        }
+        if (!best.getUniqueId().equals(me.target)) {
+            me.reset();
+            me.target = best.getUniqueId();
+        }
+
+        // the turn the target's movement asked for vs the turn the shooter made, this tick
+        int a = bestTrack.at(ago), b = bestTrack.at(ago + 1);
+        if (b < 0) return;
+        // the shooter's own eye one tick back, so their own movement is part of the asked turn too
+        int m1 = me.at(1), m0 = me.at(0);
+        double eyeUp = ey - me.y[m0];
+        double[] now = bearing(ex, ey, ez, bestTrack, a);
+        double[] before = bearing(me.x[m1], me.y[m1] + eyeUp, me.z[m1], bestTrack, b);
+        double needYaw = wrap(now[0] - before[0]), needPitch = now[1] - before[1];
+        double need = Math.hypot(needYaw, needPitch);
+        if (need < s.minTargetTurn()) return; // target barely moves on screen: nothing to learn
+        double madeYaw = wrap(me.yaw - me.prevYaw), madePitch = me.pitch - me.prevPitch;
+        double residual = Math.hypot(madeYaw - needYaw, madePitch - needPitch);
+        double center = bestErr / bestRadius;
+
+        if (me.residual == null || me.residual.length != s.window()) {
+            me.residual = new double[s.window()];
+            me.center = new double[s.window()];
+            me.samples = 0;
+        }
+        me.residual[me.samples % s.window()] = residual;
+        me.center[me.samples % s.window()] = center;
+        me.samples++;
+        me.speedSum += need;
+
+        long nowMs = System.currentTimeMillis();
+        boolean cooled = nowMs - me.alertAt >= s.cooldownMs();
+
+        // wall: following a moving player that is behind blocks
+        if (center <= 1.0 && !visible(p, eye, bestTrack, a)) {
+            if (++me.wall >= s.wallTicks() && cooled) {
+                me.alertAt = nowMs;
+                alert(p, "wall", String.format(Locale.ROOT, "followed %s behind blocks for %d ticks",
+                        best.getName(), me.wall));
+                me.wall = 0;
+            }
+        } else {
+            me.wall = 0;
+        }
+
+        // lock: a full window of tracking with a near zero median difference, on the body center
+        if (me.samples >= s.window()) {
+            double medRes = median(me.residual), medCenter = median(me.center);
+            if (medRes <= s.maxResidual() && medCenter <= s.maxCenter() && cooled) {
+                me.alertAt = nowMs;
+                alert(p, "lock", String.format(Locale.ROOT,
+                        "tracked %s for %d ticks, median turn error %.2f°, %.0f%% from center, target %.1f°/tick",
+                        best.getName(), s.window(), medRes, medCenter * 100, me.speedSum / me.samples));
+            }
+            if (me.samples >= s.window() * 4) { // keep the window sliding without the counter growing
+                me.samples = s.window();
+                me.speedSum = me.speedSum / 4;
+            }
+        }
+    }
+
+    private static boolean visible(Player p, Location eye, Track tr, int i) {
+        Vector to = new Vector(tr.x[i] - eye.getX(), tr.y[i] + AIM_HEIGHT - eye.getY(), tr.z[i] - eye.getZ());
+        double len = to.length();
+        if (len < 0.5) return true;
+        return p.getWorld().rayTraceBlocks(eye, to.multiply(1 / len), len, FluidCollisionMode.NEVER, true) == null;
+    }
+
+    private static double[] bearing(double ex, double ey, double ez, Track tr, int i) {
+        double dx = tr.x[i] - ex, dy = tr.y[i] + AIM_HEIGHT - ey, dz = tr.z[i] - ez;
+        double yaw = Math.toDegrees(Math.atan2(-dx, dz));
+        double pitch = -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)));
+        return new double[]{yaw, pitch};
     }
 
     private static void alert(Player shooter, String kind, String detail) {
-        String text = "§bGrim §8» §f" + shooter.getName() + " §7silah nişanı şüpheli (§e" + kind + "§7): " + detail;
+        String label = kind.equals("wall") ? "duvar arkası takip" : "nişan kilidi";
+        String text = "§bGrim §8» §f" + shooter.getName() + " §7şüpheli: §e" + label + " §8(" + detail + ")";
         GrimACBukkitLoaderPlugin.LOADER.getLogger().warning("[CityRP] aim " + kind + " " + shooter.getName() + ": " + detail);
         GrimAbstractAPI api = GrimAPI.INSTANCE.getExternalAPI();
         for (Player staff : Bukkit.getOnlinePlayers()) {
@@ -207,7 +264,21 @@ final class GunAim {
         }
     }
 
-    // ------------------------------------------------------------------ geometry
+    // ------------------------------------------------------------------ math
+
+    static double wrap(double deg) {
+        deg %= 360;
+        if (deg > 180) deg -= 360;
+        if (deg < -180) deg += 360;
+        return deg;
+    }
+
+    static double median(double[] v) {
+        double[] c = v.clone();
+        Arrays.sort(c);
+        int n = c.length;
+        return n % 2 == 1 ? c[n / 2] : (c[n / 2 - 1] + c[n / 2]) / 2;
+    }
 
     static double[] direction(float yaw, float pitch) {
         double y = Math.toRadians(yaw), p = Math.toRadians(pitch);
@@ -215,22 +286,13 @@ final class GunAim {
         return new double[]{-xz * Math.sin(y), -Math.sin(p), xz * Math.cos(y)};
     }
 
+    static double[] normalize(double x, double y, double z) {
+        double len = Math.sqrt(x * x + y * y + z * z);
+        return new double[]{x / len, y / len, z / len};
+    }
+
     static double angle(double[] a, double[] b) {
         double dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         return Math.toDegrees(Math.acos(Math.max(-1, Math.min(1, dot))));
-    }
-
-    /** Angle (degrees) between the look ray and the nearest point of a vertical segment (the target's body axis). */
-    static double angleToSegment(double ex, double ey, double ez, double[] dir, double tx, double y0, double y1, double tz) {
-        // the point of the axis closest to the ray, clamped to the body
-        double dx = tx - ex, dz = tz - ez;
-        double horiz = dir[0] * dx + dir[2] * dz;
-        double xzSq = Math.max(1e-6, dir[0] * dir[0] + dir[2] * dir[2]);
-        double yOnRay = ey + dir[1] * Math.max(0, horiz) / xzSq;
-        double ty = Math.max(y0, Math.min(y1, yOnRay));
-        double vx = tx - ex, vy = ty - ey, vz = tz - ez;
-        double len = Math.sqrt(vx * vx + vy * vy + vz * vz);
-        if (len < 1e-6) return 0;
-        return angle(dir, new double[]{vx / len, vy / len, vz / len});
     }
 }
