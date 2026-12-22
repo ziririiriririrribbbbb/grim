@@ -51,10 +51,11 @@ final class AimWatch extends PacketListenerAbstract {
             if (c == null) c = new MemoryConfiguration(); // a file without the section gets the defaults
             AimAnalyzer.Settings d = AimAnalyzer.Settings.DEFAULT;
             return new Config(c.getBoolean("enabled", true), c.getBoolean("trace", false),
-                    (long) clamp(c.getDouble("cooldown-seconds", 30), 0, 3600) * 1000L,
+                    (long) clamp(c.getDouble("cooldown-seconds", 10), 0, 3600) * 1000L,
                     new AimAnalyzer.Settings(
                             clamp(c.getDouble("max-distance", d.maxDistance()), 8, 256),
                             clamp(c.getDouble("follow.max-unexplained", d.maxUnexplained()), 0.01, 0.6),
+                            clamp(c.getDouble("follow.max-mismatch", d.maxMismatch()), 0.005, 0.5),
                             clamp(c.getDouble("follow.limit", d.followLimit()), 1, 100),
                             clamp(c.getDouble("follow.fade-per-minute", d.followFadePerMinute()), 0, 100),
                             clamp(c.getDouble("snap.min-turn", d.snapTurn()), 8, 180),
@@ -152,18 +153,18 @@ final class AimWatch extends PacketListenerAbstract {
         }
         AimAnalyzer.Finding found = a.evaluate(c.limits());
         if (aimedAt != null) {
-            trace.offer(String.format(Locale.ROOT, "%d,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.2f,%.2f",
+            trace.offer(String.format(Locale.ROOT, "%d,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.2f,%.2f,%.3f",
                     System.currentTimeMillis(), player.getName(), player.x, eyeY, player.z, player.yaw, player.pitch,
                     aimedAt.getUuid(), (aimedBox.minX + aimedBox.maxX) / 2, aimedBox.minY, aimedBox.maxY,
                     (aimedBox.minZ + aimedBox.maxZ) / 2, aimedBox.maxX - aimedBox.minX,
-                    a.lastUnexplained(), a.followScore(), a.snapScore()));
+                    a.lastUnexplained(), a.followScore(), a.snapScore(), a.lastMismatch()));
         }
         if (found == AimAnalyzer.Finding.NONE) return;
         long now = System.currentTimeMillis();
         if (now - w.alertAt < c.cooldownMs()) return;
         w.alertAt = now;
         String detail = found == AimAnalyzer.Finding.FOLLOW
-                ? String.format(Locale.ROOT, "elle açıklanamayan takip, sapma %%%.0f", a.lastUnexplained() * 100)
+                ? String.format(Locale.ROOT, "elle açıklanamayan takip, sapma %%%.0f", Math.min(a.lastUnexplained(), a.lastMismatch()) * 100)
                 : "tek tikte hedefe dönüş";
         String name = player.getName();
         Bukkit.getScheduler().runTask(GrimACBukkitLoaderPlugin.LOADER, () -> alert(name, found, detail));

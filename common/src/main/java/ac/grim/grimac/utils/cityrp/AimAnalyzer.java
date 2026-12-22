@@ -11,6 +11,9 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
  *     smoothed one). Over a short window that rule explains its turns almost completely. A hand reacts late and is
  *     noisy, so a large part stays unexplained. A window only counts while the turn speed changes: a constant turn
  *     looks the same for both.</li>
+ *     <li>Match: the turn equals the target's own movement across the view in the same tick, plus a fixed share of the
+ *     miss. Works at constant speed and within 0.4 seconds. In real play (2026-12-22) a hand never came below 0.098,
+ *     an aimbot stayed near 0, also with its smoothing on.</li>
  *     <li>Snap: from rest onto a body in a single client tick and dead still again (or straight back). A hand needs
  *     several ticks for a large turn.</li>
  * </ul>
@@ -20,12 +23,15 @@ public final class AimAnalyzer {
 
     public enum Finding { NONE, FOLLOW, SNAP }
 
-    public record Settings(double maxDistance, double maxUnexplained, double followLimit, double followFadePerMinute,
+    public record Settings(double maxDistance, double maxUnexplained, double maxMismatch, double followLimit, double followFadePerMinute,
                            double snapTurn, double snapLimit, double snapFadePerMinute) {
-        public static final Settings DEFAULT = new Settings(96, 0.18, 4, 2, 20, 3, 1);
+        public static final Settings DEFAULT = new Settings(96, 0.18, 0.04, 5, 3, 20, 3, 1);
     }
 
     private static final int WINDOW = 16, STEP = 4;
+    private static final int MATCH_WINDOW = 8;
+    /** Least turn speed (degrees per tick, root mean square) for a match: slower, mouse steps and rounding decide. */
+    private static final double MIN_TURN = 0.1;
     private static final int RING = 32, MASK = RING - 1;
     /** Least change in turn speed (degrees per tick, standard deviation) that a window needs. */
     private static final double MIN_VARIATION = 0.35;
@@ -40,7 +46,7 @@ public final class AimAnalyzer {
 
     private static final class Target {
         final double[] x = new double[RING], low = new double[RING], high = new double[RING], z = new double[RING];
-        int since, seen, evaluated;
+        int since, seen, evaluated, matched;
     }
 
     private final Int2ObjectMap<Target> targets = new Int2ObjectOpenHashMap<>();
@@ -51,7 +57,7 @@ public final class AimAnalyzer {
     private double follow, snap;
     /** Horizontal look direction of this tick. */
     private double lookX, lookZ;
-    private double lastUnexplained = Double.NaN;
+    private double lastUnexplained = Double.NaN, lastMismatch = Double.NaN;
 
     /** Forget the camera path (teleport, gun put away, menu opened) but keep the evidence. */
     public void interrupt() {
@@ -96,6 +102,9 @@ public final class AimAnalyzer {
         lookX = -Math.sin(rad);
         lookZ = Math.cos(rad);
         boolean mayFollow = tick - since >= WINDOW + 2 && turnVaries();
+        double turned = tick - since >= MATCH_WINDOW + 3 ? turnSquares(MATCH_WINDOW) : 0;
+        boolean mayMatch = turned >= MIN_TURN * MIN_TURN * MATCH_WINDOW;
+        double mismatch = Double.MAX_VALUE;
         boolean maySnap = tick - since >= 4 && isSnap(s.snapTurn());
         for (var it = targets.values().iterator(); it.hasNext(); ) {
             Target t = it.next();
@@ -107,18 +116,26 @@ public final class AimAnalyzer {
                 t.evaluated = tick;
                 if (isAhead(t)) best = Math.min(best, unexplained(t));
             }
+            if (mayMatch && tick - t.since >= MATCH_WINDOW + 3 && tick - t.matched >= STEP) {
+                t.matched = tick;
+                if (isAhead(t)) mismatch = Math.min(mismatch, mismatch(t, turned));
+            }
             if (maySnap && !snapped && tick - t.since >= 4) snapped = landedOn(t);
         }
         if (best != Double.MAX_VALUE) {
             lastUnexplained = best;
-            // clearly below the limit counts fully, near it partly; a window far above it speaks for a hand
+            // clearly below the limit counts fully, near it partly
             double max = s.maxUnexplained();
             if (best < max) follow += Math.min(1, (max - best) / (max * 0.5));
-            else if (best > max * 1.8) follow = Math.max(0, follow - 0.5);
-            if (follow >= s.followLimit()) {
-                follow = 0;
-                return Finding.FOLLOW;
-            }
+        }
+        if (mismatch != Double.MAX_VALUE) {
+            lastMismatch = mismatch;
+            double max = s.maxMismatch();
+            if (mismatch < max) follow += Math.min(1, (max - mismatch) / (max * 0.5));
+        }
+        if (follow >= s.followLimit()) {
+            follow = 0;
+            return Finding.FOLLOW;
         }
         if (snapped) {
             snap++;
@@ -135,6 +152,11 @@ public final class AimAnalyzer {
         return lastUnexplained;
     }
 
+    /** Part of the camera movement of the last matched window that does not go with the target (0 = a program). */
+    public double lastMismatch() {
+        return lastMismatch;
+    }
+
     public double followScore() {
         return follow;
     }
@@ -145,6 +167,12 @@ public final class AimAnalyzer {
 
     private double turn(int ago) {
         return yaw[(tick - ago) & MASK] - yaw[(tick - ago - 1) & MASK];
+    }
+
+    private double turnSquares(int window) {
+        double sq = 0;
+        for (int a = 0; a < window; a++) sq += turn(a) * turn(a);
+        return sq;
     }
 
     private double turnVariance() {
@@ -191,6 +219,30 @@ public final class AimAnalyzer {
             if (share < 0.08 || share > 1.4) continue;
             double left = Math.max(0, variance - cov * share);
             best = Math.min(best, Math.sqrt(left / variance));
+        }
+        return best;
+    }
+
+    /** Compares each turn with the target's movement plus share * miss; returns the rest relative to the turns. */
+    private double mismatch(Target t, double turned) {
+        double best = Double.MAX_VALUE;
+        for (int[] timing : TIMINGS) {
+            double see = 0, sed = 0, sdd = 0, miss = 0;
+            int first = tick - MATCH_WINDOW;
+            double before = bearing(t, first - timing[0], first - timing[1]);
+            for (int a = MATCH_WINDOW - 1; a >= 0; a--) {
+                double now = bearing(t, tick - a - timing[0], tick - a - timing[1]);
+                double e = wrap(before - yaw[(tick - a - 1) & MASK]);
+                double d = turn(a) - wrap(now - before);
+                before = now;
+                see += e * e;
+                sed += e * d;
+                sdd += d * d;
+                miss += Math.abs(e);
+            }
+            if (miss / MATCH_WINDOW > MAX_MISS / 2) continue;
+            double share = see < 1e-9 ? 0 : Math.max(0, Math.min(1.2, sed / see));
+            best = Math.min(best, Math.sqrt(Math.max(0, sdd - 2 * share * sed + share * share * see) / turned));
         }
         return best;
     }

@@ -10,5 +10,5 @@
 - Tuning: set `debug: true` in cityrp.yml to log suppressed flags; punishments stay Grim's default (alert/log only).
 - Gun aim lock detection: `AimAnalyzer` (common, pure math, tested with simulated hands and aimbots) fed by `AimWatch`
   (bukkit) on CLIENT_TICK_END, on the netty thread, with Grim's compensated player positions. "follow": the turn is a
-  fixed share of the remaining angle; "snap": one-tick turn onto a body from rest. Staff alert + log only.
+  fixed share of the remaining angle, or equals the target's own movement (tuned on a real cheat test, 2026-12-22); "snap": one-tick turn onto a body from rest. Staff alert + log only.
   `aim.trace: true` writes the raw data to plugins/GrimAC/aim-trace.csv for tuning.
