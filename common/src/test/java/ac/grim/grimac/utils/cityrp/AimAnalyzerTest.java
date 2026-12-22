@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Simulated fights: strafing players seen through the client's interpolation, aimed at by a hand or by a program. */
 class AimAnalyzerTest {
 
-    enum Bot { HARD, ONE_TICK_LATE, OFFSET, MOUSE_STEPS, SMOOTH_HALF, SMOOTH_SLOW, SPEED_LIMIT, PER_FRAME_144, PER_FRAME_60 }
+    enum Bot { HARD, ONE_TICK_LATE, OFFSET, MOUSE_STEPS, SMOOTH_HALF, SMOOTH_SLOW, SPEED_LIMIT, PER_FRAME_144, PER_FRAME_60, GLIDE }
 
     /** A player walking with Minecraft ground friction and random strafes. */
     private static final class Walker {
@@ -127,6 +127,8 @@ class AimAnalyzerTest {
             // turned while drawing a frame: the last frame before the tick is up to one frame old
             case PER_FRAME_144 -> b + (last - b) * r.nextDouble() * 0.14;
             case PER_FRAME_60 -> b + (last - b) * r.nextDouble() * 0.33;
+            // "legit" setting: goes along with the target and drifts slowly towards it
+            case GLIDE -> y + (b - last) + (last - y) * 0.05;
         };
     }
 
@@ -222,7 +224,7 @@ class AimAnalyzerTest {
         int alerts = 0;
         // 240 players, 5 minutes of nonstop tracking each
         for (int i = 0; i < 240; i++) {
-            Random r = new Random(1000 + i);
+            Random r = new Random(500_000 + i);
             if (run(hand(skill, r), r, 4 + i % 16, i % 2 == 0, 20 * 300, i % 4 < 2) >= 0) alerts++;
         }
         assertEquals(0, alerts);

@@ -62,14 +62,17 @@ aim:
   # Yükseltmek daha çok yakalar, yanlış alarm riskini de artırır. "limit" kadar kanıt birikince uyarı.
   follow:
     max-unexplained: 0.18
-    limit: 4
-    fade-per-minute: 2
+    # Kameranın dönüşü hedefin ekrandaki hareketinden ne kadar ayrılıyor (0,4 sn'lik ölçüm). Gerçek kayıtta el en az
+    # 0.098, aimbot 0-0.05 (yumuşatma açıkken de).
+    max-mismatch: 0.04
+    limit: 5
+    fade-per-minute: 3
   # Sıçrama: dururken tek tikte en az "min-turn" derece dönüp oyuncunun üstünde yine durmak (ya da aynen geri dönmek).
   snap:
     min-turn: 20
     limit: 3
     fade-per-minute: 1
   # Aynı oyuncu için iki uyarı arası en az süre.
-  cooldown-seconds: 30
+  cooldown-seconds: 10
   # Ayar için: silahlı oyuncuların nişan verisini plugins/GrimAC/aim-trace.csv dosyasına yazar (en çok 20 MB).
   trace: false
