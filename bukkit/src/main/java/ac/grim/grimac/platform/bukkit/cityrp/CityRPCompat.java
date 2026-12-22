@@ -10,6 +10,8 @@ import ac.grim.grimac.manager.init.start.StartableInitable;
 import ac.grim.grimac.manager.init.stop.StoppableInitable;
 import ac.grim.grimac.platform.bukkit.GrimACBukkitLoaderPlugin;
 import ac.grim.grimac.player.GrimPlayer;
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.event.PacketListenerCommon;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -80,8 +82,9 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
     /** Sampled once per tick (gun every 2): whether a player holds a gun, and rides or has a CursorUI screen. */
     private final Map<UUID, Boolean> gunHeld = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> busy = new ConcurrentHashMap<>();
-    private final GunAim aim = new GunAim(p -> Boolean.TRUE.equals(gunHeld.get(p.getUniqueId())),
-            p -> Boolean.TRUE.equals(busy.get(p.getUniqueId())));
+    private final AimWatch aim = new AimWatch(id -> Boolean.TRUE.equals(gunHeld.get(id)) && !Boolean.TRUE.equals(busy.get(id)));
+    private PacketListenerCommon aimListener;
+    private BukkitTask traceTask;
     private BukkitTask task;
     private Attribute movementSpeed;
     private Method xvVehicleOfRider;
@@ -107,12 +110,19 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
         // Hooks are looked up after every plugin has enabled.
         Bukkit.getScheduler().runTask(plugin, this::hook);
         task = Bukkit.getScheduler().runTaskTimer(plugin, this::sample, 1L, 1L);
+        aimListener = PacketEvents.getAPI().getEventManager().registerListener(aim);
+        traceTask = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin,
+                () -> aim.flushTrace(plugin.getDataFolder().toPath()), 100L, 100L);
     }
 
     @Override
     public void stop() {
         if (task != null) task.cancel();
         task = null;
+        if (traceTask != null) traceTask.cancel();
+        traceTask = null;
+        if (aimListener != null) PacketEvents.getAPI().getEventManager().unregisterListener(aimListener);
+        aimListener = null;
         HandlerList.unregisterAll(this);
         until.clear();
         xvRiding.clear();
@@ -131,10 +141,7 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
             if (!file.exists()) plugin.saveResource("cityrp.yml", false);
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
             rules = Rules.parse(yaml);
-            GunAim.Settings aimSettings = GunAim.Settings.parse(yaml.getConfigurationSection("aim"));
-            // the aim tracker lives on the main thread; a reload may come from any thread
-            if (Bukkit.isPrimaryThread()) aim.configure(aimSettings);
-            else Bukkit.getScheduler().runTask(plugin, () -> aim.configure(aimSettings));
+            aim.configure(yaml.getConfigurationSection("aim"));
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING, "[CityRP] cityrp.yml could not be read, compatibility is off", e);
             rules = Rules.DISABLED;
@@ -250,7 +257,6 @@ public final class CityRPCompat implements StartableInitable, StoppableInitable,
             if (p.getPose() == Pose.SWIMMING && !p.isInWater()) mark(r, id, State.POSE, now);
             if (movementLocked(p)) mark(r, id, State.LOCKED, now);
         }
-        aim.tick();
     }
 
     private void mark(Rules r, UUID id, State s, long now) {

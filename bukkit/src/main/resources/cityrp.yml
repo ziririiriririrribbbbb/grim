@@ -51,25 +51,25 @@ states:
     grace-ms: 1500
     checks: ["Simulation", "Phase", "GroundSpoof", "NoFall", "*Sprint", "AntiKB", "Knockback"]
 
-# Nişan kilidi tespiti (Minefield Guns). İsabete bakılmaz; silah elindeyken her tik, nişangâhına en yakın
-# oyuncu ekranında kayarken (hedefin ping kadar önceki konumuyla) kameranın hedefi ne kadar kusursuz izlediği
-# ölçülür. İnsan geç tepki verir, fazla/eksik çevirir; aimbot hedefin istediği dönüşü neredeyse birebir yapar.
+# Nişan kilidi tespiti (Minefield Guns). İsabete bakılmaz; silah elindeyken kameranın nasıl döndüğüne bakılır.
+# Oyuncunun kendi paketlerinden, ana tik dışında hesaplanır (MSPT'ye yük bindirmez).
 # Araçtaki ya da CursorUI ekranı açık oyuncu sayılmaz. Yalnız yetkiliye uyarı (/grim alerts) + konsol, ceza yok.
 aim:
   enabled: true
   max-distance: 96
-  # Nişangâha bu kadar dereceden yakın oyuncu hedef sayılır.
-  cone: 6
-  # Hedef ekranda tik başına en az bu kadar derece kaymalı (yavaş hedefte ölçüm yapılmaz).
-  min-target-turn: 1.2
-  # Kilit: "window" tik boyunca dönüş farkının medyanı "max-residual" dereceden azsa ve nişan vücut
-  # merkezine "max-center" (yarı genişlik oranı) kadar yakınsa uyarı.
-  lock:
-    window: 40
-    max-residual: 0.3
-    max-center: 0.5
-  # Duvar arkası: blok arkasındaki hareketli oyuncuyu "ticks" tik boyunca nişangâhında tutmak.
-  wall:
-    ticks: 30
+  # Takip: aimbot her tikte kalan açının sabit bir oranını döner (sert kilitte hepsini, yumuşakta bir kısmını).
+  # "max-unexplained": dönüşün bu kuralla açıklanamayan payı. Program 0-0.15, el genelde 0.3 üstü.
+  # Yükseltmek daha çok yakalar, yanlış alarm riskini de artırır. "limit" kadar kanıt birikince uyarı.
+  follow:
+    max-unexplained: 0.18
+    limit: 4
+    fade-per-minute: 2
+  # Sıçrama: dururken tek tikte en az "min-turn" derece dönüp oyuncunun üstünde yine durmak (ya da aynen geri dönmek).
+  snap:
+    min-turn: 20
+    limit: 3
+    fade-per-minute: 1
   # Aynı oyuncu için iki uyarı arası en az süre.
   cooldown-seconds: 30
+  # Ayar için: silahlı oyuncuların nişan verisini plugins/GrimAC/aim-trace.csv dosyasına yazar (en çok 20 MB).
+  trace: false
