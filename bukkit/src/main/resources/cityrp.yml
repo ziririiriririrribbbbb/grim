@@ -28,13 +28,13 @@ states:
   gun:
     grace-ms: 1500
     checks: ["Aim*", "BadPackets*", "PacketOrder*", "MultiActions*", "Post", "NoSlow", "*Sprint",
-             "*Place*", "*Break", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
+             "*Place*", "*Break*", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
 
   # CursorUI imleci ya da ekranı açık (telefon, harita, menüler): sahte hotbar/oyun modu yalnız istemcide.
   cursor:
     grace-ms: 2000
     checks: ["Aim*", "BadPackets*", "PacketOrder*", "MultiActions*", "Post", "NoSlow", "*Sprint", "Simulation",
-             "*Place*", "*Break", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
+             "*Place*", "*Break*", "InvalidInteract*", "MultiInteract*", "SelfInteract", "FastStab"]
 
   # Sunucunun zorla verdiği duruş: yere düşmüş (CitySaglik) ya da yüzüstü (silah). Yatak/uyku Grim'de zaten var.
   pose:
