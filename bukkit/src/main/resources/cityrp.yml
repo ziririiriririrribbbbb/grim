@@ -67,6 +67,12 @@ aim:
     max-mismatch: 0.04
     limit: 5
     fade-per-minute: 3
+  # Hedefin önüne (ping + mermi süresi kadar ileri) nişan alan aimbot'lar. "max-mismatch": 1 sn'lik dönüşün bu kuralla
+  # açıklanamayan payı. Gerçek kayıtta el en az 0.19, böyle bir aimbot sık sık 0.1'in altında.
+  lead:
+    max-mismatch: 0.1
+    limit: 7
+    fade-per-minute: 6
   # Sıçrama: dururken tek tikte en az "min-turn" derece dönüp oyuncunun üstünde yine durmak (ya da aynen geri dönmek).
   snap:
     min-turn: 20
@@ -74,5 +80,9 @@ aim:
     fade-per-minute: 1
   # Aynı oyuncu için iki uyarı arası en az süre.
   cooldown-seconds: 10
-  # Ayar için: silahlı oyuncuların nişan verisini plugins/GrimAC/aim-trace.csv dosyasına yazar (en çok 20 MB).
+  # Hile istemcisi izi: normal oyunun hiç göndermediği paketler (saniyede bir ping ölçümü, aynı tuş paketinin tekrarı).
+  # Silahsız oyuncuda da bakılır. Yalnız yetkiliye uyarı.
+  client-marks: true
+  # Ayar için: silahlı oyuncuların nişan verisini plugins/GrimAC/aim-trace.csv dosyasına yazar (20 MB dolunca
+  # aim-trace.old.csv olur, yenisi başlar).
   trace: false
