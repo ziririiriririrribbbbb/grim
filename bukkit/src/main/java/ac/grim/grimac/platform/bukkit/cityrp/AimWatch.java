@@ -6,6 +6,7 @@ import ac.grim.grimac.api.GrimUser;
 import ac.grim.grimac.platform.bukkit.GrimACBukkitLoaderPlugin;
 import ac.grim.grimac.player.GrimPlayer;
 import ac.grim.grimac.utils.cityrp.AimAnalyzer;
+import ac.grim.grimac.utils.cityrp.ClientMarks;
 import ac.grim.grimac.utils.collisions.datatypes.SimpleCollisionBox;
 import ac.grim.grimac.utils.data.packetentity.PacketEntity;
 import com.github.retrooper.packetevents.event.PacketListenerAbstract;
@@ -15,7 +16,9 @@ import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
 import com.github.retrooper.packetevents.protocol.player.GameMode;
+import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.util.Vector3d;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerInput;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.MemoryConfiguration;
@@ -25,6 +28,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,11 +50,11 @@ final class AimWatch extends PacketListenerAbstract {
 
     private static final long MAX_TRACE_BYTES = 20_000_000;
 
-    private record Config(boolean enabled, boolean trace, long cooldownMs, AimAnalyzer.Settings limits) {
+    private record Config(boolean enabled, boolean marks, boolean trace, long cooldownMs, AimAnalyzer.Settings limits) {
         static Config parse(ConfigurationSection c) {
             if (c == null) c = new MemoryConfiguration(); // a file without the section gets the defaults
             AimAnalyzer.Settings d = AimAnalyzer.Settings.DEFAULT;
-            return new Config(c.getBoolean("enabled", true), c.getBoolean("trace", false),
+            return new Config(c.getBoolean("enabled", true), c.getBoolean("client-marks", true), c.getBoolean("trace", false),
                     (long) clamp(c.getDouble("cooldown-seconds", 10), 0, 3600) * 1000L,
                     new AimAnalyzer.Settings(
                             clamp(c.getDouble("max-distance", d.maxDistance()), 8, 256),
@@ -58,6 +62,9 @@ final class AimWatch extends PacketListenerAbstract {
                             clamp(c.getDouble("follow.max-mismatch", d.maxMismatch()), 0.005, 0.5),
                             clamp(c.getDouble("follow.limit", d.followLimit()), 1, 100),
                             clamp(c.getDouble("follow.fade-per-minute", d.followFadePerMinute()), 0, 100),
+                            clamp(c.getDouble("lead.max-mismatch", d.maxLeadMismatch()), 0.01, 0.5),
+                            clamp(c.getDouble("lead.limit", d.leadLimit()), 1, 100),
+                            clamp(c.getDouble("lead.fade-per-minute", d.leadFadePerMinute()), 0, 100),
                             clamp(c.getDouble("snap.min-turn", d.snapTurn()), 8, 180),
                             clamp(c.getDouble("snap.limit", d.snapLimit()), 1, 100),
                             clamp(c.getDouble("snap.fade-per-minute", d.snapFadePerMinute()), 0, 100)));
@@ -75,6 +82,7 @@ final class AimWatch extends PacketListenerAbstract {
     }
 
     private final Map<UUID, Watched> watched = new ConcurrentHashMap<>();
+    private final Map<UUID, ClientMarks> marks = new ConcurrentHashMap<>();
     private final ArrayBlockingQueue<String> trace = new ArrayBlockingQueue<>(20_000);
     private final Predicate<UUID> armed;
     private volatile Config config = Config.parse(null);
@@ -91,16 +99,20 @@ final class AimWatch extends PacketListenerAbstract {
 
     void quit(UUID id) {
         watched.remove(id);
+        marks.remove(id);
     }
 
     void clear() {
         watched.clear();
+        marks.clear();
         trace.clear();
     }
 
     @Override
     public void onPacketReceive(PacketReceiveEvent event) {
         PacketTypeCommon type = event.getPacketType();
+        if (type == PacketType.Play.Client.DEBUG_PING || type == PacketType.Play.Client.PLAYER_INPUT
+                || type == PacketType.Play.Client.CLIENT_TICK_END) mark(event, type);
         boolean teleport = type == PacketType.Play.Client.TELEPORT_CONFIRM;
         if (type != PacketType.Play.Client.CLIENT_TICK_END && !teleport) return;
         Config c = config;
@@ -125,6 +137,29 @@ final class AimWatch extends PacketListenerAbstract {
         tick(c, player, w);
     }
 
+    /** Every player, armed or not: packets that the vanilla client never sends this way. */
+    private void mark(PacketReceiveEvent event, PacketTypeCommon type) {
+        UUID id = event.getUser().getUUID();
+        if (id == null || !config.marks()) return;
+        ClientMarks m = marks.computeIfAbsent(id, k -> new ClientMarks());
+        ClientMarks.Mark found = ClientMarks.Mark.NONE;
+        if (type == PacketType.Play.Client.CLIENT_TICK_END) {
+            m.tickEnd();
+        } else if (type == PacketType.Play.Client.DEBUG_PING) {
+            found = m.ping();
+        } else if (event.getUser().getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_21_2)) {
+            WrapperPlayClientPlayerInput in = new WrapperPlayClientPlayerInput(event);
+            found = m.input((in.isForward() ? 1 : 0) | (in.isBackward() ? 2 : 0) | (in.isLeft() ? 4 : 0) | (in.isRight() ? 8 : 0)
+                    | (in.isJump() ? 16 : 0) | (in.isShift() ? 32 : 0) | (in.isSprint() ? 64 : 0));
+        }
+        if (found == ClientMarks.Mark.NONE) return;
+        String name = event.getUser().getName();
+        String detail = found == ClientMarks.Mark.PING
+                ? "saniyede bir gizli ping ölçümü, tek başına kanıt değil" : "aynı tuş paketini tekrar gönderiyor";
+        String kind = found.name();
+        Bukkit.getScheduler().runTask(GrimACBukkitLoaderPlugin.LOADER, () -> alert(name, "hile istemcisi izi", kind, detail));
+    }
+
     private void tick(Config c, GrimPlayer player, Watched w) {
         AimAnalyzer a = w.analyzer;
         double eyeY = player.y + player.getEyeHeight();
@@ -140,7 +175,7 @@ final class AimWatch extends PacketListenerAbstract {
             if (sq > maxSq || sq < 1) continue;
             SimpleCollisionBox box = e.getPossibleCollisionBoxes();
             double x = (box.minX + box.maxX) / 2, z = (box.minZ + box.maxZ) / 2;
-            a.target(System.identityHashCode(e), x, box.minY, z, box.maxY - box.minY);
+            a.target(System.identityHashCode(e), x, box.minY, z, box.maxY - box.minY, at.x, at.z);
             if (c.trace()) {
                 double off = Math.abs(Math.toDegrees(Math.atan2(player.x - x, z - player.z)) - player.yaw) % 360;
                 off = Math.min(off, 360 - off);
@@ -153,25 +188,32 @@ final class AimWatch extends PacketListenerAbstract {
         }
         AimAnalyzer.Finding found = a.evaluate(c.limits());
         if (aimedAt != null) {
-            trace.offer(String.format(Locale.ROOT, "%d,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.2f,%.2f,%.3f",
+            trace.offer(String.format(Locale.ROOT, "%d,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.2f,%.2f,%.3f,%.4f,%.4f,%.3f,%.2f",
                     System.currentTimeMillis(), player.getName(), player.x, eyeY, player.z, player.yaw, player.pitch,
                     aimedAt.getUuid(), (aimedBox.minX + aimedBox.maxX) / 2, aimedBox.minY, aimedBox.maxY,
                     (aimedBox.minZ + aimedBox.maxZ) / 2, aimedBox.maxX - aimedBox.minX,
-                    a.lastUnexplained(), a.followScore(), a.snapScore(), a.lastMismatch()));
+                    a.lastUnexplained(), a.followScore(), a.snapScore(), a.lastMismatch(),
+                    aimedAt.trackedServerPosition.getPos().x, aimedAt.trackedServerPosition.getPos().z, a.lastLeadMismatch(), a.leadScore()));
         }
         if (found == AimAnalyzer.Finding.NONE) return;
         long now = System.currentTimeMillis();
         if (now - w.alertAt < c.cooldownMs()) return;
         w.alertAt = now;
         String detail = found == AimAnalyzer.Finding.FOLLOW
-                ? String.format(Locale.ROOT, "elle açıklanamayan takip, sapma %%%.0f", Math.min(a.lastUnexplained(), a.lastMismatch()) * 100)
+                ? String.format(Locale.ROOT, "elle açıklanamayan takip, sapma %%%.0f", least(a) * 100)
                 : "tek tikte hedefe dönüş";
         String name = player.getName();
-        Bukkit.getScheduler().runTask(GrimACBukkitLoaderPlugin.LOADER, () -> alert(name, found, detail));
+        Bukkit.getScheduler().runTask(GrimACBukkitLoaderPlugin.LOADER, () -> alert(name, found == AimAnalyzer.Finding.SNAP ? "hedefe sıçrama" : "nişan kilidi", found.name(), detail));
     }
 
-    private static void alert(String shooter, AimAnalyzer.Finding kind, String detail) {
-        String label = kind == AimAnalyzer.Finding.SNAP ? "hedefe sıçrama" : "nişan kilidi";
+    /** The smallest rest of the three follow measures (each is NaN until it was taken once). */
+    private static double least(AimAnalyzer a) {
+        double least = 1;
+        for (double v : new double[]{a.lastUnexplained(), a.lastMismatch(), a.lastLeadMismatch()}) if (v < least) least = v;
+        return least;
+    }
+
+    private static void alert(String shooter, String label, String kind, String detail) {
         String text = "§bGrim §8» §f" + shooter + " §7şüpheli: §e" + label + " §8(" + detail + ")";
         GrimACBukkitLoaderPlugin.LOADER.getLogger().warning("[CityRP] aim " + kind + " " + shooter + ": " + detail);
         GrimAbstractAPI api = GrimAPI.INSTANCE.getExternalAPI();
@@ -189,7 +231,8 @@ final class AimWatch extends PacketListenerAbstract {
         trace.drainTo(lines);
         Path file = folder.resolve("aim-trace.csv");
         try {
-            if (Files.exists(file) && Files.size(file) > MAX_TRACE_BYTES) return;
+            if (Files.exists(file) && Files.size(file) > MAX_TRACE_BYTES)
+                Files.move(file, folder.resolve("aim-trace.old.csv"), StandardCopyOption.REPLACE_EXISTING);
             Files.write(file, lines, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (IOException e) {
             GrimACBukkitLoaderPlugin.LOADER.getLogger().log(Level.WARNING, "[CityRP] aim-trace.csv could not be written", e);

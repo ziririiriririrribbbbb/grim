@@ -2,6 +2,7 @@ package ac.grim.grimac.utils.cityrp;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -161,8 +162,8 @@ class AimAnalyzerTest {
         AimAnalyzer a = new AimAnalyzer();
         Walker target = new Walker(r, 0, distance), me = new Walker(r, 0, 0);
         Seen seen = new Seen();
-        seen.x = target.x;
-        seen.z = target.z;
+        seen.x = seen.goalX = target.x;
+        seen.z = seen.goalZ = target.z;
         GrimAxis gx = new GrimAxis(), gz = new GrimAxis();
         gx.startLow = gx.startHigh = gx.goal = target.x;
         gz.startLow = gz.startHigh = gz.goal = target.z;
@@ -183,7 +184,7 @@ class AimAnalyzerTest {
                 z = gz.tick(t % 2 == 0, target.z, split);
             }
             a.look(me.x, 65.62, me.z, (float) yaw, 5);
-            a.target(1, x, 64, z, 1.8);
+            a.target(1, x, 64, z, 1.8, seen.goalX, seen.goalZ);
             if (a.evaluate(AimAnalyzer.Settings.DEFAULT) == AimAnalyzer.Finding.FOLLOW) return t;
         }
         return -1;
@@ -230,6 +231,78 @@ class AimAnalyzerTest {
         assertEquals(0, alerts);
     }
 
+    /**
+     * A gun aimbot as found in the wild: aims ahead of the last position the server sent, by the target's speed (cut
+     * when it changes direction) times ping and bullet time, 120 times a second, with the jumps between two solutions
+     * eased out and the rest smoothed. Tremble is what a "human" setting would add on top, in degrees.
+     */
+    private static int runLeading(Random r, double distance, double lead, double smoothMs, double tremble, int ticks) {
+        AimAnalyzer a = new AimAnalyzer();
+        Walker target = new Walker(r, 0, distance), me = new Walker(r, 0, 0);
+        Seen seen = new Seen();
+        seen.x = seen.goalX = target.x;
+        seen.z = seen.goalZ = target.z;
+        boolean moves = r.nextBoolean(), shoots = r.nextBoolean();
+        double yaw = 5, shake = 0, goal = Double.NaN, jumpX = 0, jumpZ = 0;
+        double aimX = seen.goalX, aimZ = seen.goalZ, speedX = 0, speedZ = 0, dt = 1 / 120.0;
+        double knownX = seen.goalX, knownZ = seen.goalZ;
+        for (int t = 0; t < ticks; t++) {
+            for (int f = 1; f <= 6; f++) {
+                double keep = Math.exp(-dt / 0.06);
+                jumpX *= keep;
+                jumpZ *= keep;
+                double x = aimX + speedX * f / 6 + jumpX, z = aimZ + speedZ * f / 6 + jumpZ;
+                double next = unwrap(Math.toDegrees(Math.atan2(me.x - x, z - me.z)), yaw);
+                if (!Double.isNaN(goal)) yaw += unwrap(next - goal, 0);
+                goal = next;
+                yaw += (next - yaw) * (smoothMs <= 0 ? 1 : 1 - Math.exp(-dt * 1000 / smoothMs));
+            }
+            if (shoots && t % 60 < 30) yaw += (r.nextDouble() - 0.5) * 0.35;
+            shake = shake * 0.6 + r.nextGaussian() * tremble * 0.8;
+            target.tick(r.nextInt(3) == 0 ? 0.28 : 0.216);
+            if (moves) me.tick(0.216);
+            double oldX = seen.goalX, oldZ = seen.goalZ;
+            seen.tick(t, target);
+            // one position in twenty reaches Grim a tick late
+            if (t % 2 != 0 || r.nextInt(20) != 0) {
+                knownX = seen.goalX;
+                knownZ = seen.goalZ;
+            }
+            a.look(me.x, 65.62, me.z, (float) (yaw + shake), 5);
+            a.target(1, seen.x, 64, seen.z, 1.8, knownX, knownZ);
+            if (a.evaluate(AimAnalyzer.Settings.DEFAULT) == AimAnalyzer.Finding.FOLLOW) return t;
+
+            double fromX = aimX + speedX, fromZ = aimZ + speedZ;
+            if (t % 2 == 0) {
+                double vx = (seen.goalX - oldX) / 2, vz = (seen.goalZ - oldZ) / 2;
+                double cut = vx * speedX + vz * speedZ < 0 ? 0.25 : 1;
+                speedX = vx * cut;
+                speedZ = vz * cut;
+            }
+            aimX = seen.goalX + speedX * lead;
+            aimZ = seen.goalZ + speedZ * lead;
+            jumpX += fromX - aimX;
+            jumpZ += fromZ - aimZ;
+        }
+        return -1;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, 60, 0, 54", "2.5, 60, 0, 54", "4, 60, 0, 48", "2.5, 0, 0, 54", "2.5, 200, 0, 54", "2.5, 60, 0.05, 30"})
+    void leadingProgramsAreFound(double lead, double smoothMs, double tremble, int least) {
+        int found = 0;
+        long sum = 0;
+        for (int i = 0; i < 60; i++) {
+            int t = runLeading(new Random(77 + i * 31L), new double[]{8, 20, 45}[i % 3], lead, smoothMs, tremble, 20 * 45);
+            if (t >= 0) {
+                found++;
+                sum += t;
+            }
+        }
+        System.out.printf("leading %.1f ticks, smooth %.0f ms, tremble %.2f: %d/60, %.1f s%n", lead, smoothMs, tremble, found, found == 0 ? 0 : sum / 20.0 / found);
+        assertTrue(found >= least, found + "/60");
+    }
+
     private static int snaps(int turnTicks, boolean back) {
         AimAnalyzer a = new AimAnalyzer();
         int found = 0;
@@ -238,7 +311,7 @@ class AimAnalyzerTest {
             for (int t = 0; t < 20; t++) {
                 float yaw = t < 10 ? from : t - 9 >= turnTicks ? (back && t - 9 > turnTicks ? from : 0) : from * (1 - (t - 9f) / turnTicks);
                 a.look(0, 65.62, 0, yaw, 2);
-                a.target(1, 0, 64, 12, 1.8);
+                a.target(1, 0, 64, 12, 1.8, 0, 12);
                 if (a.evaluate(AimAnalyzer.Settings.DEFAULT) == AimAnalyzer.Finding.SNAP) found++;
             }
         }
